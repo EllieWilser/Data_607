@@ -1,0 +1,434 @@
+---
+title: "Data Prep: Heating Oil Refill Calculator"
+author: "Ellie Wilser"
+format:
+  html:
+    theme: cosmo
+    toc: true
+    code-fold: true
+    embed-resources: true
+execute:
+  message: false
+  warning: false
+editor: visual
+---
+
+This file pulls every data source from its API, caches the raw downloads in `data/`, builds the weekly feature table, and saves the cleaned results as `.rds` files. **Render this file first**, then render `oil_refill.qmd`, which only reads the saved files.
+
+Re-render this file to refresh the data, for example to pick up new EIA weeks or a new NWS forecast.
+
+## Price Data
+
+These chunks pull the heating oil and crude oil prices from the EIA API v2. Each series is saved to `data/` the first time, so re-rendering reads the CSV instead of calling the API again. Set `refresh = TRUE` in a call to download a series fresh.
+
+The EIA API needs a free key (register at <https://www.eia.gov/opendata/register.php>). Put it in `~/.Renviron` as `EIA_API_KEY=your_key_here`, then restart R.
+
+| Series | EIA ID | Frequency | Role |
+|----|----|----|----|
+| NY residential No. 2 heating oil | `W_EPD2F_PRS_SNY_DPG` | Weekly (Oct-Mar) | Target |
+| NY Harbor No. 2 heating oil spot | `EER_EPD2F_PF4_Y35NY_DPG` | Daily | Wholesale |
+| NY Harbor ULSD spot | `EER_EPD2DXL0_PF4_Y35NY_DPG` | Daily | Wholesale backup |
+| WTI crude spot (Cushing) | `RWTC` | Daily | Crude |
+
+```{r}
+#| label: price-setup
+#| message: false
+
+library(tidyverse)
+library(httr2)
+
+dir.create("data", showWarnings = FALSE)
+
+eia_key <- Sys.getenv("EIA_API_KEY")
+if (eia_key == "") {
+  stop("Set EIA_API_KEY in ~/.Renviron (free key: https://www.eia.gov/opendata/register.php), then restart R.")
+}
+
+# Start of the price history (matches the weather data)
+price_start <- "2005-01-01"
+```
+
+```{r}
+#| label: load-eia-function
+
+# Pulls one EIA series and caches it as data/eia_<series>_<start>.csv.
+# route: the API path, e.g. "petroleum/pri/wfr" (weekly retail), "petroleum/pri/spt" (spot),
+#        "petroleum/pri/fut" (futures, which EIA stopped updating in April 2024). Browse routes at https://www.eia.gov/opendata/browser/
+# EIA returns at most 5,000 rows per request, so this loops over pages.
+load_eia_series <- function(route, series, frequency, start = price_start, refresh = FALSE) {
+  cache_file <- file.path("data", glue::glue("eia_{series}_{start}.csv"))
+  if (!refresh && file.exists(cache_file)) {
+    return(read_csv(cache_file, show_col_types = FALSE))
+  }
+
+  page_size <- 5000
+  offset    <- 0
+  pages     <- list()
+
+  repeat {
+    body <- request(glue::glue("https://api.eia.gov/v2/{route}/data/")) |>
+      req_url_query(
+        api_key              = eia_key,
+        frequency            = frequency,
+        `data[0]`            = "value",
+        `facets[series][]`   = series,
+        start                = start,
+        `sort[0][column]`    = "period",
+        `sort[0][direction]` = "asc",
+        offset               = offset,
+        length               = page_size
+      ) |>
+      req_retry(max_tries = 3) |>
+      req_perform() |>
+      resp_body_json(simplifyVector = TRUE)
+
+    page  <- as_tibble(body$response$data)
+    pages <- append(pages, list(page))
+    if (nrow(page) < page_size) break
+    offset <- offset + page_size
+  }
+
+  raw <- bind_rows(pages)
+  if (nrow(raw) == 0) {
+    stop(glue::glue("EIA returned no rows for {series} on route {route}. Check the ID and route."))
+  }
+
+  out <- raw |>
+    transmute(
+      date   = as.Date(period),
+      series = series,
+      value  = as.numeric(value)       # dollars per gallon (WTI: dollars per barrel)
+    ) |>
+    filter(!is.na(value)) |>
+    arrange(date)
+
+  write_csv(out, cache_file)
+  out
+}
+```
+
+```{r}
+#| label: load-prices
+
+# Target: weekly residential price, New York. Collected Mondays, October to March only.
+retail_ny <- load_eia_series("petroleum/pri/wfr", "W_EPD2F_PRS_SNY_DPG", "weekly")
+
+# Wholesale: NY Harbor No. 2 heating oil spot, plus ULSD in case heating oil stopped updating
+spot_ho   <- load_eia_series("petroleum/pri/spt", "EER_EPD2F_PF4_Y35NY_DPG",    "daily")
+spot_ulsd <- load_eia_series("petroleum/pri/spt", "EER_EPD2DXL0_PF4_Y35NY_DPG", "daily")
+
+# Crude: WTI spot at Cushing, OK (dollars per barrel)
+spot_wti  <- load_eia_series("petroleum/pri/spt", "RWTC", "daily")
+
+# Supply: U.S. weekly ending stocks of distillate fuel oil (thousand barrels).
+# Week ends Friday; EIA publishes it the following Wednesday.
+dist_stocks <- load_eia_series("petroleum/stoc/wstk", "WDISTUS1", "weekly")
+
+# NYMEX heating oil futures (EER_EPD2F_PE1_Y35NY_DPG) are left out: EIA stopped
+# updating them in April 2024. The front-month future tracks the NY Harbor spot
+# price closely, so the spot series covers the same signal.
+```
+
+```{r}
+#| label: check-prices
+
+# Check: date range and row count for each series.
+# If a series' last_date is old, EIA has stopped updating it; use the backup instead.
+bind_rows(retail_ny, spot_ho, spot_ulsd, spot_wti, dist_stocks) |>
+  group_by(series) |>
+  summarise(
+    first_date = min(date),
+    last_date  = max(date),
+    n_rows     = n(),
+    .groups    = "drop"
+  )
+```
+
+## Weather Data
+
+These chunks load the weather and household data for the K-factor calculation. None of these sources need an API key. NOAA's NCEI services are open, and the NWS API only asks for a User-Agent header (set `NWS_USER_AGENT` in `~/.Renviron`).
+
+```{r}
+#| label: tank-setup
+#| message: false
+
+library(tidyverse)
+library(httr2)
+library(jsonlite)
+
+# Folder for cached downloads, so re-rendering doesn't hit the APIs every time
+dir.create("data", showWarnings = FALSE)
+
+# ---- Location ---------------------------------------------------------------
+# Default: Albany International Airport (upstate NY). Change to the customer's area.
+# Find GHCN station IDs at https://www.ncei.noaa.gov/cdo-web/datatools/findstation
+station_id <- "USW00014735"   # GHCN-Daily ID (Albany Intl Airport, NY)
+site_lat   <- 42.7473          # used for the NWS forecast
+site_lon   <- -73.7995
+
+# HDD base temperature (°F); 65 is the US standard
+hdd_base <- 65
+```
+
+### Historical daily temperatures → observed HDD
+
+```{r}
+#| label: load-historical-hdd
+
+# NCEI Access Data Service: daily-summaries (GHCN-Daily). No key needed.
+# Docs: https://www.ncei.noaa.gov/support/access-data-service-api-user-documentation
+load_ncei_daily <- function(station, start_date, end_date, cache = TRUE) {
+  cache_file <- file.path("data", glue::glue("ncei_daily_{station}_{start_date}_{end_date}.csv"))
+  if (cache && file.exists(cache_file)) return(read_csv(cache_file, show_col_types = FALSE))
+
+  resp <- request("https://www.ncei.noaa.gov/access/services/data/v1") |>
+    req_url_query(
+      dataset    = "daily-summaries",
+      stations   = station,
+      dataTypes  = "TMAX,TMIN,TAVG",
+      startDate  = start_date,
+      endDate    = end_date,
+      units      = "standard",   # °F
+      format     = "csv"
+    ) |>
+    req_retry(max_tries = 3) |>
+    req_perform()
+
+  out <- resp |>
+    resp_body_string() |>
+    read_csv(show_col_types = FALSE) |>
+    rename_with(tolower) |>
+    mutate(date = as.Date(date))
+
+  if (cache) write_csv(out, cache_file)
+  out
+}
+
+# Pull enough history to cover the EIA backtest window (heating seasons).
+# Large ranges can time out; if so, loop over years with map_dfr().
+hist_temps <- load_ncei_daily(station_id, "2005-01-01", as.character(Sys.Date() - 1))
+
+# Daily HDD from the mean of max/min (the NOAA convention).
+# TAVG is often missing at older stations, so it isn't used here.
+hist_hdd <- hist_temps |>
+  transmute(
+    date,
+    tmax, tmin,
+    tmean = (tmax + tmin) / 2,
+    hdd   = pmax(hdd_base - tmean, 0)
+  )
+
+glimpse(hist_hdd)
+```
+
+### 1991-2020 daily HDD normals
+
+```{r}
+#| label: load-hdd-normals
+
+# NCEI publishes one CSV per station with all daily normals. No key needed.
+# DLY-HTDD-NORMAL = normal heating degree days (base 65°F) for that calendar day.
+load_hdd_normals <- function(station, cache = TRUE) {
+  cache_file <- file.path("data", glue::glue("normals_{station}.csv"))
+  url <- glue::glue("https://www.ncei.noaa.gov/data/normals-daily/1991-2020/access/{station}.csv")
+
+  if (cache && file.exists(cache_file)) {
+    raw <- read_csv(cache_file, show_col_types = FALSE)
+  } else {
+    raw <- read_csv(url, show_col_types = FALSE)
+    if (cache) write_csv(raw, cache_file)
+  }
+
+  raw |>
+    transmute(
+      month_day  = DATE,                  # "MM-DD" (includes 02-29)
+      normal_hdd = `DLY-HTDD-NORMAL`
+    )
+}
+
+hdd_normals <- load_hdd_normals(station_id)
+
+glimpse(hdd_normals)
+```
+
+### NWS 7-day forecast (live app only)
+
+```{r}
+#| label: load-nws-forecast
+
+# api.weather.gov needs a User-Agent identifying the app. Put your own in
+# ~/.Renviron as NWS_USER_AGENT="(your app name, your contact)"; the
+# fallback below is generic.
+nws_user_agent <- Sys.getenv("NWS_USER_AGENT", "(Data607 refill calculator)")
+
+load_nws_forecast <- function(lat, lon) {
+  nws_req <- function(url) {
+    request(url) |>
+      req_user_agent(nws_user_agent) |>
+      req_headers(Accept = "application/geo+json") |>
+      req_retry(max_tries = 3) |>
+      req_perform() |>
+      resp_body_json(simplifyVector = TRUE)
+  }
+
+  # Step 1: lat/lon -> the gridpoint forecast URL for that location
+  point <- nws_req(glue::glue("https://api.weather.gov/points/{round(lat, 4)},{round(lon, 4)}"))
+
+  # Step 2: the 12-hour forecast periods (day/night) for ~7 days
+  fc <- nws_req(point$properties$forecast)
+
+  as_tibble(fc$properties$periods) |>
+    transmute(
+      start      = ymd_hms(startTime),
+      date       = as.Date(substr(startTime, 1, 10)),  # local date from the timestamp
+      is_daytime = isDaytime,
+      temp_f     = temperature,
+      short_forecast = shortForecast
+    )
+}
+
+nws_periods <- load_nws_forecast(site_lat, site_lon)
+
+# Collapse day/night periods into a daily high/low.
+# Day 1 can be missing its high if this runs in the evening.
+nws_daily <- nws_periods |>
+  group_by(date) |>
+  summarise(
+    tmax = max(temp_f[is_daytime],  na.rm = TRUE),
+    tmin = min(temp_f[!is_daytime], na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  mutate(across(c(tmax, tmin), \(x) if_else(is.infinite(x), NA_real_, x)))
+
+nws_daily
+```
+
+## Weekly table and features
+
+```{r}
+#| label: weekly-dataframe
+
+week_of <- function(date) floor_date(date, "week", week_start = 1) + days(7)
+
+weekly_mean <- function(daily, col_name) {
+  daily |>
+    mutate(week = week_of(date)) |>
+    group_by(week) |>
+    summarise("{col_name}" := mean(value, na.rm = TRUE), .groups = "drop")
+}
+
+weekly_spot <- weekly_mean(spot_ho,  "spot_ho")   # $/gal
+weekly_wti  <- weekly_mean(spot_wti, "wti")       # $/bbl
+
+# Distillate stocks: a Friday reading is published the next Wednesday, so it is
+# first known on the Monday after that (Friday + 10 days).
+weekly_dist <- dist_stocks |>
+  transmute(week = week_of(date + days(5)), dist_stocks = value)
+
+weekly_hdd <- hist_hdd |>
+  mutate(month_day = format(date, "%m-%d")) |>
+  left_join(hdd_normals, by = "month_day") |>
+  mutate(week = week_of(date)) |>
+  group_by(week) |>
+  summarise(
+    hdd_days        = sum(!is.na(hdd)),
+    hdd_week        = sum(hdd),
+    normal_hdd_week = sum(normal_hdd),
+    .groups = "drop"
+  ) |>
+  mutate(across(c(hdd_week, normal_hdd_week), \(x) if_else(hdd_days == 7, x, NA_real_)))
+
+all_weeks <- tibble(week = seq(min(retail_ny$date), max(retail_ny$date), by = "week"))
+
+weekly_df <- all_weeks |>
+  left_join(retail_ny |> select(week = date, retail = value), by = "week") |>
+  left_join(weekly_spot, by = "week") |>
+  left_join(weekly_wti,  by = "week") |>
+  left_join(weekly_dist, by = "week") |>
+  left_join(weekly_hdd,  by = "week") |>
+  mutate(
+    in_season    = month(week) %in% c(10:12, 1:3),
+    season_start = if_else(month(week) >= 7, year(week), year(week) - 1),
+    season       = paste0(season_start, "-", str_sub(season_start + 1, 3, 4))
+  ) |>
+  group_by(season) |>
+  mutate(week_of_season = if_else(in_season, cumsum(in_season), NA_integer_)) |>
+  ungroup() |>
+  select(-season_start, -hdd_days)
+
+
+```
+
+```{r}
+#| label: features-df
+
+features_df <- weekly_df |>
+  arrange(week) |>
+  mutate(
+    ws_change_1w = (spot_ho / lag(spot_ho, 1) - 1) * 100,
+    ws_change_2w = (spot_ho / lag(spot_ho, 2) - 1) * 100,
+    ws_change_4w = (spot_ho / lag(spot_ho, 4) - 1) * 100,
+    
+    r_to_ws_spread = retail - spot_ho,
+    # Spread compared to its average over the previous 52 weeks (past only),
+    # since dealer markups have drifted up over the years
+    spread_vs_avg = r_to_ws_spread -
+      slider::slide_dbl(lag(r_to_ws_spread), \(x) mean(x, na.rm = TRUE), .before = 51),
+    
+    r_change_1w = (retail / lag(retail, 1) - 1) * 100,
+    r_change_2w = (retail / lag(retail, 2) - 1) * 100,
+    
+    crude_change_4w = (wti / lag(wti, 4) - 1) * 100,
+    crack_spread    = spot_ho * 42 - wti,
+
+    # Supply: distillate stocks, 4-week change and vs. the same week last year
+    dist_change_4w    = (dist_stocks / lag(dist_stocks, 4) - 1) * 100,
+    dist_vs_last_year = (dist_stocks / lag(dist_stocks, 52) - 1) * 100,
+    
+    hdd_minus_normal = hdd_week - normal_hdd_week,
+    hdd_forcast_4w   = lead(normal_hdd_week, 1) + lead(normal_hdd_week, 2) +
+      lead(normal_hdd_week, 3) + lead(normal_hdd_week, 4)
+  ) |>
+  group_by(season) |>
+  mutate(to_date_HDD_minus_normal = cumsum(replace_na(hdd_minus_normal, 0))) |>
+  ungroup() |>
+  rename(season_week = week_of_season) |>
+  mutate(spread_vs_avg = if_else(is.nan(spread_vs_avg), NA_real_, spread_vs_avg))
+
+model_df <- features_df |> filter(in_season)
+
+```
+
+## Save cleaned data for oil_refill.qmd
+
+```{r}
+#| label: save-clean-data
+
+# Price summary table, shown in the report's Data section
+price_summary <- bind_rows(retail_ny, spot_ho, spot_ulsd, spot_wti, dist_stocks) |>
+  group_by(series) |>
+  summarise(
+    first_date = min(date),
+    last_date  = max(date),
+    n_rows     = n(),
+    .groups    = "drop"
+  )
+
+# Settings the report needs
+prep_settings <- list(
+  station_id  = station_id,
+  site_lat    = site_lat,
+  site_lon    = site_lon,
+  hdd_base    = hdd_base,
+  price_start = price_start,
+  prepared_at = Sys.time()
+)
+
+write_rds(features_df,   "data/features_df.rds")
+write_rds(hdd_normals,   "data/hdd_normals.rds")
+write_rds(nws_daily,     "data/nws_daily.rds")
+write_rds(price_summary, "data/price_summary.rds")
+write_rds(prep_settings, "data/prep_settings.rds")
+
+list.files("data", pattern = "\\.rds$")
+```

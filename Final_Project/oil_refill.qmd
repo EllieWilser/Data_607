@@ -41,7 +41,7 @@ Before deciding whether to wait, the tool needs to know how long the household c
 
 - The **K-factor** is the number of heating degree days (HDD) a home goes through per gallon of oil. It depends on the house, and can be calculated with information from the home owner.
 - Daily HDD come from NOAA (observed values and 1991–2020 normals), or the NWS 7-day forecast in the live app.
-- Starting from the current tank level, daily usage (HDD divided by K-factor) is subtracted until the tank reaches 1/4 full, the usual point where a household should reorder. The number of days until that point is the household's waiting window.
+- Starting from the current tank level, daily usage (HDD divided by K-factor) is subtracted until the tank reaches the **reserve level**, the point where the household must reorder. The reserve is set in gallons, not as a fraction of the tank: about a week of oil at the coldest normal winter burn rate, plus a small cushion for sludge at the bottom of the tank. A fixed 1/4 tank is too little for a small tank (a 175 gal tank's 1/4 is less than a cold week's burn) and far more than needed for a large one. The number of days until the reserve level is the household's waiting window.
 
 #### Step 2: Buy/wait classifier
 
@@ -49,183 +49,70 @@ The next step is creating a buy/wait classifier that predicts whether the retail
 
 The predictors will include wholesale oil prices, weather data, and price data from the previous year.
 
-#### Step 3: The classifier vs. "fill at 1/4 tank"
+#### Step 3: The classifier vs. "fill at reserve"
 
 The model will be tested against a simple baseline on historical EIA weekly residential prices:
 
-- **Baseline:** the household refills whenever the tank reaches 1/4 full, at whatever the price is that week.
-- **Model strategy:** within the waiting window from Step 1, the household follows the classifier's buy/wait call each week, and always refills before the tank runs below 1/4.
+- **Baseline:** the household refills whenever the tank reaches the reserve level, at whatever the price is that week.
+- **Model strategy:** once the tank has room for a dealer's minimum delivery, the household follows the classifier's buy/wait call each week, and always refills before the tank runs below the reserve level.
 
 ### Data
 
-#### Weather Data
+All data is pulled and cleaned in `data_prep.qmd`, which saves the results to `data/`. **Render `data_prep.qmd` first**, then this file. This file only reads the saved files, so it never calls an API.
 
-These chunks load the weather and household data for the K-factor calculation. None of these sources need an API key. NOAA's NCEI services are open, and the NWS API only asks for a User-Agent header (set `NWS_USER_AGENT` in `~/.Renviron`).
+| Source | What it provides | Access |
+|------------------------|------------------------|------------------------|
+| EIA API v2, weekly heating oil and propane prices | New York weekly residential No. 2 heating oil price (the target) | Free key (`EIA_API_KEY` in `~/.Renviron`) |
+| EIA API v2, spot prices | NY Harbor No. 2 heating oil and ULSD spot prices, WTI crude | Same key |
+| EIA API v2, weekly stocks | U.S. distillate fuel oil inventories | Same key |
+| NOAA NCEI daily summaries | Daily high and low temperatures, Albany Intl Airport, for heating degree days | No key |
+| NOAA NCEI 1991-2020 normals | Normal daily heating degree days | No key |
+| NWS api.weather.gov | 7-day forecast for the tank calculator | User-Agent only |
+
+NYMEX heating oil futures were left out because EIA stopped updating them in April 2024. The NY Harbor spot price carries the same signal.
 
 ```{r}
-#| label: tank-setup
+#| label: load-clean-data
 #| message: false
 
 library(tidyverse)
-library(httr2)
-library(jsonlite)
 
-# Folder for cached downloads, so re-rendering doesn't hit the APIs every time
-dir.create("data", showWarnings = FALSE)
-
-# ---- Location ---------------------------------------------------------------
-# Default: Albany International Airport (upstate NY). Change to the customer's area.
-# Find GHCN station IDs at https://www.ncei.noaa.gov/cdo-web/datatools/findstation
-station_id <- "USW00014735"   # GHCN-Daily ID (Albany Intl Airport, NY)
-site_lat   <- 42.7473          # used for the NWS forecast
-site_lon   <- -73.7995
-
-# HDD base temperature (°F); 65 is the US standard
-hdd_base <- 65
-```
-
-##### Historical daily temperatures → observed HDD
-
-```{r}
-#| label: load-historical-hdd
-
-# NCEI Access Data Service: daily-summaries (GHCN-Daily). No key needed.
-# Docs: https://www.ncei.noaa.gov/support/access-data-service-api-user-documentation
-load_ncei_daily <- function(station, start_date, end_date, cache = TRUE) {
-  cache_file <- file.path("data", glue::glue("ncei_daily_{station}_{start_date}_{end_date}.csv"))
-  if (cache && file.exists(cache_file)) return(read_csv(cache_file, show_col_types = FALSE))
-
-  resp <- request("https://www.ncei.noaa.gov/access/services/data/v1") |>
-    req_url_query(
-      dataset    = "daily-summaries",
-      stations   = station,
-      dataTypes  = "TMAX,TMIN,TAVG",
-      startDate  = start_date,
-      endDate    = end_date,
-      units      = "standard",   # °F
-      format     = "csv"
-    ) |>
-    req_retry(max_tries = 3) |>
-    req_perform()
-
-  out <- resp |>
-    resp_body_string() |>
-    read_csv(show_col_types = FALSE) |>
-    rename_with(tolower) |>
-    mutate(date = as.Date(date))
-
-  if (cache) write_csv(out, cache_file)
-  out
+if (!file.exists("data/features_df.rds")) {
+  stop("Cleaned data not found. Render data_prep.qmd first.")
 }
 
-# Pull enough history to cover the EIA backtest window (heating seasons).
-# Large ranges can time out; if so, loop over years with map_dfr().
-hist_temps <- load_ncei_daily(station_id, "2015-01-01", as.character(Sys.Date() - 1))
+features_df   <- read_rds("data/features_df.rds")
+hdd_normals   <- read_rds("data/hdd_normals.rds")
+nws_daily     <- read_rds("data/nws_daily.rds")
+price_summary <- read_rds("data/price_summary.rds")
+prep_settings <- read_rds("data/prep_settings.rds")
 
-# Daily HDD from the mean of max/min (the NOAA convention).
-# TAVG is often missing at older stations, so it isn't used here.
-hist_hdd <- hist_temps |>
-  transmute(
-    date,
-    tmax, tmin,
-    tmean = (tmax + tmin) / 2,
-    hdd   = pmax(hdd_base - tmean, 0)
-  )
-
-glimpse(hist_hdd)
+hdd_base <- prep_settings$hdd_base
 ```
-
-##### 1991-2020 daily HDD normals
 
 ```{r}
-#| label: load-hdd-normals
+#| label: data-summary
 
-# NCEI publishes one CSV per station with all daily normals. No key needed.
-# DLY-HTDD-NORMAL = normal heating degree days (base 65°F) for that calendar day.
-load_hdd_normals <- function(station, cache = TRUE) {
-  cache_file <- file.path("data", glue::glue("normals_{station}.csv"))
-  url <- glue::glue("https://www.ncei.noaa.gov/data/normals-daily/1991-2020/access/{station}.csv")
+# Date range of each price series
+price_summary
 
-  if (cache && file.exists(cache_file)) {
-    raw <- read_csv(cache_file, show_col_types = FALSE)
-  } else {
-    raw <- read_csv(url, show_col_types = FALSE)
-    if (cache) write_csv(raw, cache_file)
-  }
-
-  raw |>
-    transmute(
-      month_day  = DATE,                  # "MM-DD" (includes 02-29)
-      normal_hdd = `DLY-HTDD-NORMAL`
-    )
-}
-
-hdd_normals <- load_hdd_normals(station_id)
-
-glimpse(hdd_normals)
+# Weekly table: weeks per heating season
+features_df |>
+  filter(in_season) |>
+  count(season, name = "weeks")
 ```
 
-##### NWS 7-day forecast (live app only)
-
-```{r}
-#| label: load-nws-forecast
-
-# api.weather.gov needs a User-Agent identifying the app. Put your own in
-# ~/.Renviron as NWS_USER_AGENT="(your app name, your contact)"; the
-# fallback below is generic.
-nws_user_agent <- Sys.getenv("NWS_USER_AGENT", "(Data607 refill calculator)")
-
-load_nws_forecast <- function(lat, lon) {
-  nws_req <- function(url) {
-    request(url) |>
-      req_user_agent(nws_user_agent) |>
-      req_headers(Accept = "application/geo+json") |>
-      req_retry(max_tries = 3) |>
-      req_perform() |>
-      resp_body_json(simplifyVector = TRUE)
-  }
-
-  # Step 1: lat/lon -> the gridpoint forecast URL for that location
-  point <- nws_req(glue::glue("https://api.weather.gov/points/{round(lat, 4)},{round(lon, 4)}"))
-
-  # Step 2: the 12-hour forecast periods (day/night) for ~7 days
-  fc <- nws_req(point$properties$forecast)
-
-  as_tibble(fc$properties$periods) |>
-    transmute(
-      start      = ymd_hms(startTime),
-      date       = as.Date(substr(startTime, 1, 10)),  # local date from the timestamp
-      is_daytime = isDaytime,
-      temp_f     = temperature,
-      short_forecast = shortForecast
-    )
-}
-
-nws_periods <- load_nws_forecast(site_lat, site_lon)
-
-# Collapse day/night periods into a daily high/low.
-# Day 1 can be missing its high if this runs in the evening.
-nws_daily <- nws_periods |>
-  group_by(date) |>
-  summarise(
-    tmax = max(temp_f[is_daytime],  na.rm = TRUE),
-    tmin = min(temp_f[!is_daytime], na.rm = TRUE),
-    .groups = "drop"
-  ) |>
-  mutate(across(c(tmax, tmin), \(x) if_else(is.infinite(x), NA_real_, x)))
-
-nws_daily
-```
+Data last prepared: `r format(prep_settings$prepared_at, "%B %d, %Y")`.
 
 ##### Tank and household inputs (K-factor)
 
-### Days Until 1/4 Tank
+### Days Until Reserve Level
 
 ```{r Tank Inputs}
 
 tank_inputs <- tibble(
   tank_size_gal   = 275,
-  gallons_on_hand = 180,
+  gallons_on_hand = 300,
   occupants       = 3,
   sq_ft           = 1800,
   thermostat_f    = 68
@@ -233,10 +120,25 @@ tank_inputs <- tibble(
 
 default_k_factor <- 5.5
 hot_water_gal_per_person_day <- 0.25
+
+# Refill points in gallons (see Approach)
+reserve_days     <- 7     # days of oil to keep for delivery lead time
+sludge_gal       <- 20    # oil at the bottom that shouldn't be drawn down
+min_delivery_gal <- 100   # typical dealer minimum delivery
 ```
 
 ```{r}
 hot_water_gal_day <- hot_water_gal_per_person_day * tank_inputs$occupants
+
+# Must refill at or below this: reserve_days at the coldest normal day's burn rate
+peak_gal_day <- max(hdd_normals$normal_hdd) / default_k_factor + hot_water_gal_day
+reserve_gal  <- ceiling(reserve_days * peak_gal_day + sludge_gal)
+
+# May refill at or below this: the tank has room for a minimum delivery.
+# Never below the reserve (a small tank may have no early-fill window at all)
+early_fill_gal <- max(tank_inputs$tank_size_gal - min_delivery_gal, reserve_gal)
+
+tibble(reserve_gal, early_fill_gal)
 
 forecast_hdd <- nws_daily |>
   filter(!is.na(tmax), !is.na(tmin)) |>
@@ -264,14 +166,15 @@ hdd_path <- tibble(date = seq(start_date, by = "day", length.out = 180)) |>
 sum(is.na(hdd_path$hdd))
 count(hdd_path, source)
 ```
+
 ```{r Refill Date}
 refill_row <- hdd_path |>
-  filter( tank_amount < tank_inputs$tank_size_gal / 4) |>
+  filter( tank_amount <= reserve_gal) |>
   slice(1)
 ```
+
 ```{r Tank Amount Graph}
-quarter_tank <- tank_inputs$tank_size_gal / 4
-reorder <- hdd_path |> filter(tank_amount <= quarter_tank) |> slice(1)
+reorder <- hdd_path |> filter(tank_amount <= reserve_gal) |> slice(1)
 forecast_end <- max(hdd_path$date[hdd_path$source == "forecast"])
 
 hdd_path |>
@@ -279,10 +182,10 @@ hdd_path |>
   ggplot(aes(x = date, y = tank_amount)) +
   annotate("rect", xmin = min(hdd_path$date), xmax = forecast_end,
            ymin = -Inf, ymax = Inf, alpha = 0.1, fill = "steelblue") +
-  geom_hline(yintercept = quarter_tank, linetype = "dashed", colour = "firebrick") +
+  geom_hline(yintercept = reserve_gal, linetype = "dashed", colour = "firebrick") +
   geom_line(linewidth = 1) +
   geom_point(data = reorder, colour = "firebrick", size = 3) +
-  annotate("text", x = reorder$date, y = quarter_tank,
+  annotate("text", x = reorder$date, y = reserve_gal,
            label = paste("Reorder by", format(reorder$date, "%b %d")),
            vjust = -1, hjust = 1, colour = "firebrick") +
   scale_y_continuous(limits = c(0, tank_inputs$tank_size_gal)) +
@@ -295,5 +198,531 @@ hdd_path |>
   theme_minimal()
 ```
 
+### Price Forecasting
 
+#### Feature Engineering
 
+The features I will be using for my models are following:
+
+1.  Whole Sale Momentum: The percent change in the NY Harbor prices over 1, 2 and 4 weeks. With the following column names: `ws_change_1w` `ws_change_2w` `ws_change_4w`
+
+2.  Retail to Wholesale Spread: This is the dealers markup if the spread is high that means the retail price has room to fall. With the following column name: `r_to_ws_spread`
+
+3.  Retail Momentum: The percent change in the retail price for 1 and 2 weeks. With the following column names: `r_change_1w` `r_change_2w`
+
+4.  Crude Oil: The 4-week change in WTI, plus the crack spread (spot × 42 − WTI). With the following columns: `crude`
+
+5.  Weather: Last week's HDD minus normal, season-to-date HDD vs. normal, and normal HDD for the next N weeks. With the following column names: `hdd_minus_normal` `to_date_HDD_minus_normal` `hdd_forcast_4w`
+
+6.  Calendar: Week of winter season 1 through 26. With the column name of `season_week`
+
+The weekly table and these features are built in `data_prep.qmd` (chunks `weekly-dataframe` and `features-df`) and loaded above as `features_df`.
+
+#### Labeling
+
+In order for the model to learn whenever to buy or wait, I hav e to provide labeled data. I defined an optimal time to wait if the price for a gallon drops by 5 cents during the household's waiting window: the weeks it takes to burn from the early-fill point down to the reserve level, using the HDD that actually followed. This window is longer in mild weeks, shorter in cold weeks, and depends on tank size, so the label matches the decision the household actually faces. Smaller drops are defined as buy because they are not worth waiting for. Because the label depends on the tank, the models are retrained whenever the tank inputs change.
+
+```{r}
+#| label: Labeling
+
+# A week is labeled "wait" if the price drops at least 5 cents at some point
+# in the household's real waiting window: the weeks it takes to burn from
+# the early-fill point (when the model can first buy) down to the reserve
+# level (forced refill). The window uses the actual HDD that followed.
+wait_threshold <- 0.05                          # $/gal
+max_wait_weeks <- 8                             # cap for very mild stretches
+window_gal     <- early_fill_gal - reserve_gal  # oil burned from early-fill point to reserve
+
+# Weeks until the oil burned adds up to window_gal
+weeks_until_reserve <- function(burn) {
+  n <- length(burn)
+  map_int(seq_len(n), function(i) {
+    k <- which(cumsum(burn[i:n]) >= window_gal)[1]
+    if (is.na(k)) max_wait_weeks else min(k, max_wait_weeks)
+  })
+}
+
+# Lowest price in the next `window` weeks, staying inside the season
+future_min_window <- function(price, window) {
+  n <- length(price)
+  map_dbl(seq_len(n), function(i) {
+    w <- min(window[i], n - i)
+    if (w < 1) return(NA_real_)
+    future <- price[(i + 1):(i + w)]
+    if (all(is.na(future))) NA_real_ else min(future, na.rm = TRUE)
+  })
+}
+
+labeled_df <- features_df |>
+  arrange(week) |>
+  mutate(retail_season = if_else(in_season, retail, NA_real_)) |>
+  group_by(season, in_season) |>
+  mutate(
+    burn_label = coalesce(lead(hdd_week), lead(normal_hdd_week), 0) / default_k_factor +
+      hot_water_gal_day * 7,
+    wait_weeks = weeks_until_reserve(burn_label),
+    future_min = future_min_window(retail_season, wait_weeks)
+  ) |>
+  ungroup() |>
+  mutate(
+    label = case_when(
+      is.na(retail_season) | is.na(future_min) ~ NA_character_,
+      retail_season - future_min >= wait_threshold ~ "wait",
+      TRUE ~ "buy"
+    ),
+    label = factor(label, levels = c("buy", "wait"))
+  )
+
+model_df <- labeled_df |> filter(in_season, !is.na(label))
+
+# How long the waiting window is, and how often waiting pays off
+labeled_df |> filter(in_season) |> count(wait_weeks)
+count(model_df, label)
+```
+
+#### Time Split
+
+For the training and testing split, I used the 2 latest seasons for testing and prior 8 seasons for training. Due to this being a time-series model, I used rolling-origin cross validation. The rolling-origin always trains on the past and tests on the period right after it. Each fold that is trained on is moved by 26 weeks for testing.
+
+```{r}
+#| label: time-split
+
+library(tidymodels)
+
+train_df <- model_df |> filter(season <  "2024-25")
+test_df  <- model_df |> filter(season >= "2024-25")
+split    <- make_splits(train_df, assessment = test_df)
+
+# Rolling Origin Cross Validation
+n_init <- sum(train_df$season %in% sort(unique(train_df$season))[1:8])
+folds  <- rolling_origin(train_df, initial = n_init, assess = 26,
+                         skip = 25, cumulative = TRUE)
+```
+
+#### Models
+
+Since I am creating multiple models, I used the tidy models recipe function. I am predicting label which is buy / wait with all the predictors described above. I added two preprocessing steps, the first replaced missing values in each predictors with the column's median, this is done for the early-October where 1, 2, and 4 week change features can be missing. The second normalized predictors to be between 0 and 1, due to feature being different units.
+
+The metrics I will be using are ROC AUC and accuracy.
+
+```{r}
+#| label: recipe
+
+buy_rec <- recipe(
+  label ~ ws_change_1w + ws_change_2w + ws_change_4w + r_to_ws_spread +
+    spread_vs_avg + dist_change_4w + dist_vs_last_year +
+    r_change_1w + r_change_2w + crude_change_4w + crack_spread +
+    hdd_minus_normal + to_date_HDD_minus_normal + hdd_forcast_4w + season_week,
+  data = train_df
+) |>
+  step_impute_median(all_numeric_predictors()) |>  # early-October retail changes, first year of lags
+  step_normalize(all_numeric_predictors())
+
+buy_metrics <- metric_set(roc_auc, accuracy)
+```
+
+The 3 models I will be using are logistic regression, random forest, and XG Boost. Each model was re-sampled using the rolling origin CV folds.
+
+```{r}
+#| label: logistic-regression
+
+log_wf <- workflow() |>
+  add_recipe(buy_rec) |>
+  add_model(logistic_reg() |> set_engine("glm"))
+
+log_cv <- fit_resamples(log_wf, resamples = folds, metrics = buy_metrics)
+collect_metrics(log_cv)
+```
+
+```{r}
+#| label: random-forest
+
+rf_spec <- rand_forest(mtry = tune(), min_n = tune(), trees = 500) |>
+  set_engine("ranger", importance = "impurity", seed = 607) |>
+  set_mode("classification")
+
+rf_wf <- workflow() |>
+  add_recipe(buy_rec) |>
+  add_model(rf_spec)
+
+set.seed(607)
+rf_tune <- tune_grid(
+  rf_wf,
+  resamples = folds,
+  grid      = grid_regular(mtry(range = c(2, 8)), min_n(range = c(5, 30)), levels = 4),
+  metrics   = buy_metrics
+)
+
+show_best(rf_tune, metric = "roc_auc")
+rf_final_wf <- finalize_workflow(rf_wf, select_best(rf_tune, metric = "roc_auc"))
+```
+
+```{r}
+#| label: xgboost
+
+# Gradient-boosted trees. Needs the xgboost package: install.packages("xgboost")
+xgb_spec <- boost_tree(
+  trees      = 500,
+  tree_depth = tune(),
+  learn_rate = tune(),
+  min_n      = tune(),
+  mtry       = tune()
+) |>
+  set_engine("xgboost") |>
+  set_mode("classification")
+
+xgb_wf <- workflow() |>
+  add_recipe(buy_rec) |>
+  add_model(xgb_spec)
+
+set.seed(607)
+xgb_tune <- tune_grid(
+  xgb_wf,
+  resamples = folds,
+  grid      = 20,           # 20 random combinations; mtry's range is set from the recipe
+  metrics   = buy_metrics
+)
+
+show_best(xgb_tune, metric = "roc_auc")
+xgb_final_wf <- finalize_workflow(xgb_wf, select_best(xgb_tune, metric = "roc_auc"))
+```
+
+#### Comparison
+
+```{r}
+#| label: cv-comparison
+
+# Compare the models on the rolling folds (use this, not the test set,
+# when deciding between versions)
+bind_rows(
+  collect_metrics(log_cv) |> mutate(model = "Logistic regression"),
+  show_best(rf_tune,  metric = "roc_auc", n = 1) |> mutate(model = "Random forest"),
+  show_best(xgb_tune, metric = "roc_auc", n = 1) |> mutate(model = "XGBoost")
+) |>
+  select(model, .metric, mean, std_err)
+```
+
+```{r}
+#| label: test-results
+
+# Fit each model on all training seasons, score once on the test seasons
+log_test <- last_fit(log_wf,       split, metrics = buy_metrics)
+rf_test  <- last_fit(rf_final_wf,  split, metrics = buy_metrics)
+xgb_test <- last_fit(xgb_final_wf, split, metrics = buy_metrics)
+
+# Baseline: always guess the most common label in the training seasons
+majority_label <- names(which.max(table(train_df$label)))
+baseline_acc   <- mean(test_df$label == majority_label)
+
+bind_rows(
+  collect_metrics(log_test) |> mutate(model = "Logistic regression"),
+  collect_metrics(rf_test)  |> mutate(model = "Random forest"),
+  collect_metrics(xgb_test) |> mutate(model = "XGBoost"),
+  tibble(model = paste0("Always '", majority_label, "'"),
+         .metric = c("accuracy", "roc_auc"), .estimate = c(baseline_acc, 0.5))
+) |>
+  select(model, .metric, .estimate) |>
+  pivot_wider(names_from = .metric, values_from = .estimate)
+
+# Class balance in the test seasons
+count(test_df, label)
+
+# Which features mattered (random forest)
+rf_test |> extract_fit_engine() |> ranger::importance() |> sort(decreasing = TRUE)
+```
+
+#### Backtest: model vs. "fill at reserve"
+
+Each test season is replayed week by week for one household. The tank starts full in October and burns oil using the actual HDD of each week (K-factor and hot-water use from the tank section). Each Monday:
+
+- **Fill at reserve (baseline):** refill to full once the tank is at or below the reserve level.
+- **Fill early:** refill to full as soon as the tank has room for a minimum delivery. This shows how much of any saving comes just from buying earlier, without a model.
+- **Model strategies:** once the tank has room for a minimum delivery, refill if the model says "buy". Always refill at the reserve level, whatever the model says.
+- **Perfect hindsight:** the same rule using the true label. This is not the best possible strategy: the label assumes the household is at the early-fill point, uses a fixed 5 cent threshold, and ignores prices beyond the waiting window. So a model can beat it.
+
+At the end of each season every strategy is topped off to full at the last week's price, so all strategies buy the same total gallons and costs compare fairly. Only complete test seasons are used.
+
+```{r}
+#| label: backtest-setup
+
+tank_size     <- tank_inputs$tank_size_gal
+refill_at     <- reserve_gal       # must refill at or below this
+consider_at   <- early_fill_gal    # model can choose to refill at or below this
+buy_cutoff    <- 0.5               # P(buy) needed to count as a "buy" call
+backtest_seasons <- c("2024-25", "2025-26")   # complete test seasons
+
+# Each model's P(buy) for every test week
+pred_df <- bind_rows(
+  augment(extract_workflow(log_test), test_df) |> mutate(model = "Logistic regression"),
+  augment(extract_workflow(rf_test),  test_df) |> mutate(model = "Random forest"),
+  augment(extract_workflow(xgb_test), test_df) |> mutate(model = "XGBoost")
+) |>
+  select(model, week, .pred_buy) |>
+  pivot_wider(names_from = model, values_from = .pred_buy)
+
+# One row per in-season Monday: that week's price, and the oil burned in the
+# week that follows (actual HDD, i.e. what really happened)
+season_weeks <- labeled_df |>
+  filter(in_season, season %in% backtest_seasons) |>
+  arrange(week) |>
+  fill(retail, .direction = "down") |>
+  group_by(season) |>
+  mutate(
+    hdd_next = coalesce(lead(hdd_week), lead(normal_hdd_week), 0),
+    burn_gal = hdd_next / default_k_factor + hot_water_gal_day * 7
+  ) |>
+  ungroup() |>
+  left_join(pred_df, by = "week")
+
+# Each strategy's buy signal for each week
+strategy_names <- c("Fill at reserve", "Fill early", "Logistic regression",
+                    "Random forest", "XGBoost", "Perfect hindsight")
+
+signals <- season_weeks |>
+  mutate(
+    `Fill at reserve`    = FALSE,
+    `Fill early`    = TRUE,
+    `Logistic regression` = `Logistic regression` >= buy_cutoff,
+    `Random forest`       = `Random forest` >= buy_cutoff,
+    XGBoost               = XGBoost >= buy_cutoff,
+    `Perfect hindsight`   = label == "buy"
+  ) |>
+  select(season, week, retail, burn_gal, all_of(strategy_names)) |>
+  pivot_longer(all_of(strategy_names), names_to = "strategy", values_to = "buy_signal")
+```
+
+```{r}
+#| label: backtest-simulate
+
+# Replays one season for one strategy
+simulate_season <- function(d, key) {
+  tank <- tank_size
+  gallons <- 0
+  cost <- 0
+  deliveries <- 0
+  low_point <- tank_size
+
+  for (i in seq_len(nrow(d))) {
+    must_buy <- tank <= refill_at
+    may_buy  <- tank <= consider_at && isTRUE(d$buy_signal[i])
+
+    if (must_buy || may_buy) {
+      fill       <- tank_size - tank
+      cost       <- cost + fill * d$retail[i]
+      gallons    <- gallons + fill
+      deliveries <- deliveries + 1
+      tank       <- tank_size
+    }
+
+    tank      <- tank - d$burn_gal[i]
+    low_point <- min(low_point, tank)
+  }
+
+  # Top off at the end of the season so every strategy buys the same gallons
+  top_off <- tank_size - tank
+  tibble(
+    deliveries     = deliveries,
+    gallons_bought = gallons,
+    avg_price_paid = cost / gallons,
+    total_cost     = cost + top_off * last(d$retail),
+    low_point_gal  = low_point
+  )
+}
+
+backtest <- signals |>
+  group_by(strategy, season) |>
+  group_modify(simulate_season) |>
+  ungroup()
+
+# Per season
+backtest |>
+  group_by(season) |>
+  mutate(savings_vs_reserve = total_cost[strategy == "Fill at reserve"] - total_cost) |>
+  ungroup() |>
+  arrange(season, total_cost)
+```
+
+```{r}
+#| label: backtest-summary
+
+# Average per season. Positive savings = cheaper than filling at the reserve level.
+backtest_summary <- backtest |>
+  group_by(strategy) |>
+  summarise(
+    deliveries_per_season = mean(deliveries),
+    avg_price_paid        = weighted.mean(avg_price_paid, gallons_bought),
+    cost_per_season       = mean(total_cost),
+    lowest_tank_gal       = min(low_point_gal),
+    .groups = "drop"
+  ) |>
+  mutate(
+    savings_per_season = cost_per_season[strategy == "Fill at reserve"] - cost_per_season,
+    strategy = factor(strategy, levels = strategy_names)
+  ) |>
+  arrange(strategy)
+
+backtest_summary
+
+backtest_summary |>
+  ggplot(aes(x = savings_per_season, y = fct_rev(strategy))) +
+  geom_col(fill = "steelblue") +
+  geom_vline(xintercept = 0) +
+  scale_x_continuous(labels = scales::dollar) +
+  labs(
+    title = "Savings per season vs. filling at the reserve level",
+    subtitle = paste("Test seasons:", paste(backtest_seasons, collapse = ", ")),
+    x = "Savings per household per season", y = NULL
+  ) +
+  theme_minimal()
+```
+
+#### Validation over 12 earlier seasons
+
+Two test seasons are too few to tell skill from luck, so the same backtest is also run on the training seasons, without peeking ahead. For each season from 2012-13 to 2023-24, each model is fit only on the seasons before it, then that season is replayed with the same refill rules. The replay is repeated at buy cutoffs from 0.30 to 0.80, to check whether the 0.5 cutoff used above is reasonable. The random forest and XGBoost settings were tuned on these same seasons, so their numbers here are slightly optimistic.
+
+```{r}
+#| label: cutoff-tuning
+
+# Choose each model's buy cutoff by how much money it saves, using only
+# training seasons. For each validation season: fit the model on all earlier
+# seasons, predict that season, and replay it at every cutoff in the grid.
+cutoffs     <- seq(0.30, 0.80, by = 0.05)
+val_seasons <- sort(unique(train_df$season))[-(1:8)]   # same start as the CV folds
+
+# Weekly price and oil burned for any set of seasons (same steps as backtest-setup)
+make_season_weeks <- function(seasons) {
+  labeled_df |>
+    filter(in_season, season %in% seasons) |>
+    arrange(week) |>
+    fill(retail, .direction = "down") |>
+    group_by(season) |>
+    mutate(
+      hdd_next = coalesce(lead(hdd_week), lead(normal_hdd_week), 0),
+      burn_gal = hdd_next / default_k_factor + hot_water_gal_day * 7
+    ) |>
+    ungroup()
+}
+
+model_wfs <- list(
+  `Logistic regression` = log_wf,
+  `Random forest`       = rf_final_wf,
+  XGBoost               = xgb_final_wf
+)
+
+# P(buy) for every week of every validation season, from models that only saw earlier seasons
+set.seed(607)
+val_preds <- map(val_seasons, function(s) {
+  fit_df <- train_df |> filter(season < s)
+  weeks  <- make_season_weeks(s)
+  imap(model_wfs, function(wf, name) {
+    fitted <- fit(wf, data = fit_df)
+    weeks |>
+      mutate(model = name,
+             p_buy = predict(fitted, weeks, type = "prob")$.pred_buy)
+  }) |>
+    list_rbind()
+}) |>
+  list_rbind()
+
+# Cost of filling at the reserve level in each validation season
+val_baseline <- make_season_weeks(val_seasons) |>
+  mutate(buy_signal = FALSE) |>
+  group_by(season) |>
+  group_modify(simulate_season) |>
+  ungroup() |>
+  select(season, baseline_cost = total_cost)
+
+# Replay every validation season at every cutoff
+cutoff_results <- map(cutoffs, function(cut) {
+  val_preds |>
+    mutate(buy_signal = p_buy >= cut) |>
+    group_by(model, season) |>
+    group_modify(simulate_season) |>
+    ungroup() |>
+    mutate(cutoff = cut)
+}) |>
+  list_rbind() |>
+  left_join(val_baseline, by = "season") |>
+  mutate(savings = baseline_cost - total_cost)
+
+cutoff_summary <- cutoff_results |>
+  group_by(model, cutoff) |>
+  summarise(
+    savings_per_season = mean(savings),
+    seasons_saved      = sum(savings > 0),
+    seasons            = n(),
+    .groups = "drop"
+  )
+
+best_cutoffs <- cutoff_summary |>
+  group_by(model) |>
+  slice_max(savings_per_season, n = 1, with_ties = FALSE) |>
+  ungroup()
+
+best_cutoffs
+
+# Reference: the no-model "fill early" rule on the same seasons
+early_val <- make_season_weeks(val_seasons) |>
+  mutate(buy_signal = TRUE) |>
+  group_by(season) |>
+  group_modify(simulate_season) |>
+  ungroup() |>
+  left_join(val_baseline, by = "season") |>
+  mutate(savings = baseline_cost - total_cost)
+
+early_val_savings <- mean(early_val$savings)
+
+# 12-season results at the report's cutoff, next to filling early
+validation_table <- cutoff_summary |>
+  filter(near(cutoff, buy_cutoff)) |>
+  select(strategy = model, savings_per_season, seasons_saved, seasons) |>
+  bind_rows(tibble(strategy = "Fill early",
+                   savings_per_season = early_val_savings,
+                   seasons_saved = sum(early_val$savings > 0),
+                   seasons = nrow(early_val))) |>
+  arrange(desc(savings_per_season))
+
+validation_table
+
+cutoff_summary |>
+  ggplot(aes(x = cutoff, y = savings_per_season, color = model)) +
+  geom_hline(yintercept = 0, color = "grey50") +
+  geom_vline(xintercept = buy_cutoff, linetype = "dashed", color = "grey50") +
+  geom_hline(yintercept = early_val_savings, linetype = "dotted") +
+  geom_line() +
+  geom_point() +
+  scale_y_continuous(labels = scales::dollar) +
+  labs(
+    title = "Validation savings vs. filling at the reserve level, by buy cutoff",
+    subtitle = paste0("Training seasons ", first(val_seasons), " to ", last(val_seasons),
+                      ", ", tank_size, " gal tank. Dashed = report cutoff, dotted = fill early"),
+    x = "Buy cutoff (P(buy) needed to refill early)", y = "Savings per season", color = NULL
+  ) +
+  theme_minimal()
+```
+
+```{r}
+#| label: cutoff-test
+
+# Score the tuned cutoffs once on the test seasons, next to the 0.5 results
+test_tuned <- season_weeks |>
+  pivot_longer(names(model_wfs), names_to = "model", values_to = "p_buy") |>
+  left_join(best_cutoffs |> select(model, cutoff), by = "model") |>
+  mutate(buy_signal = p_buy >= cutoff) |>
+  group_by(model, season) |>
+  group_modify(simulate_season) |>
+  ungroup()
+
+test_baseline <- backtest |>
+  filter(strategy == "Fill at reserve") |>
+  select(season, baseline_cost = total_cost)
+
+test_tuned |>
+  left_join(test_baseline, by = "season") |>
+  group_by(model) |>
+  summarise(tuned_savings = mean(baseline_cost - total_cost)) |>
+  left_join(best_cutoffs |> select(model, cutoff), by = "model") |>
+  left_join(backtest_summary |> select(model = strategy, savings_at_report_cutoff = savings_per_season),
+            by = "model") |>
+  select(model, cutoff, savings_at_report_cutoff, tuned_savings)
+```
