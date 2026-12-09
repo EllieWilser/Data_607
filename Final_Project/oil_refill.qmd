@@ -7,7 +7,6 @@ format:
     toc: true
     toc-location: left
     toc-depth: 3
-    code-fold: true
     code-summary: "Show code"
     code-tools: true
     df-print: paged
@@ -16,6 +15,8 @@ format:
 execute:
   message: false
   warning: false
+bibliography: references.bib
+link-citations: true
 editor: visual
 ---
 
@@ -39,9 +40,9 @@ The focus is heating oil. Natural gas is left out of the buy/wait analysis becau
 
 Before deciding whether to wait, the tool needs to know how long the household can wait. This is estimated with the K-factor method that oil dealers use for automatic delivery:
 
-- The **K-factor** is the number of heating degree days (HDD) a home goes through per gallon of oil. It depends on the house, and can be calculated with information from the home owner.
-- Daily HDD come from NOAA (observed values and 1991–2020 normals), or the NWS 7-day forecast in the live app.
-- Starting from the current tank level, daily usage (HDD divided by K-factor) is subtracted until the tank reaches the **reserve level**, the point where the household must reorder. The reserve is set in gallons, not as a fraction of the tank: about a week of oil at the coldest normal winter burn rate, plus a small cushion for sludge at the bottom of the tank. A fixed 1/4 tank is too little for a small tank (a 175 gal tank's 1/4 is less than a cold week's burn) and far more than needed for a large one. The number of days until the reserve level is the household's waiting window.
+- The K-factor is the number of heating degree days (HDD) a home goes through per gallon of oil. It depends on the house, and can be calculated with information from the home owner.
+- Daily HDD come from NOAA (observed values and 1991–2020 normals) [@ncei_ghcnd; @ncei_normals], or the NWS 7-day forecast in the live app [@nws_api].
+- Starting from the current tank level, daily usage (HDD divided by K-factor) is subtracted until the tank reaches the reserve level, the point where the household must reorder. The reserve is set in gallons, not as a fraction of the tank: about a week of oil at the coldest normal winter burn rate, plus a small cushion for sludge at the bottom of the tank. A fixed 1/4 tank is too little for a small tank (a 175 gal tank's 1/4 is less than a cold week's burn) and far more than needed for a large one. The number of days until the reserve level is the household's waiting window.
 
 #### Step 2: Buy/wait classifier
 
@@ -53,21 +54,21 @@ The predictors will include wholesale oil prices, weather data, and price data f
 
 The model will be tested against a simple baseline on historical EIA weekly residential prices:
 
-- **Baseline:** the household refills whenever the tank reaches the reserve level, at whatever the price is that week.
-- **Model strategy:** once the tank has room for a dealer's minimum delivery, the household follows the classifier's buy/wait call each week, and always refills before the tank runs below the reserve level.
+- Baseline: the household refills whenever the tank reaches the reserve level, at whatever the price is that week.
+- Model strategy: once the tank has room for a dealer's minimum delivery, the household follows the classifier's buy/wait call each week, and always refills before the tank runs below the reserve level.
 
 ### Data
 
-All data is pulled and cleaned in `data_prep.qmd`, which saves the results to `data/`. **Render `data_prep.qmd` first**, then this file. This file only reads the saved files, so it never calls an API.
+All data is pulled and cleaned in `data_prep.qmd`, which saves the results to `data/`. Render **`data_prep.qmd`** first, then this file. This file only reads the saved files, so it never calls an API. All analysis is done in R [@r_core] with the tidyverse [@tidyverse].
 
 | Source | What it provides | Access |
-|------------------------|------------------------|------------------------|
-| EIA API v2, weekly heating oil and propane prices | New York weekly residential No. 2 heating oil price (the target) | Free key (`EIA_API_KEY` in `~/.Renviron`) |
+|----|----|----|
+| EIA API v2, weekly heating oil and propane prices [@eia_api] | New York weekly residential No. 2 heating oil price (the target) | Free key (`EIA_API_KEY` in `~/.Renviron`) |
 | EIA API v2, spot prices | NY Harbor No. 2 heating oil and ULSD spot prices, WTI crude | Same key |
 | EIA API v2, weekly stocks | U.S. distillate fuel oil inventories | Same key |
-| NOAA NCEI daily summaries | Daily high and low temperatures, Albany Intl Airport, for heating degree days | No key |
-| NOAA NCEI 1991-2020 normals | Normal daily heating degree days | No key |
-| NWS api.weather.gov | 7-day forecast for the tank calculator | User-Agent only |
+| NOAA NCEI daily summaries [@ncei_ghcnd; @menne2012] | Daily high and low temperatures, Albany Intl Airport, for heating degree days | No key |
+| NOAA NCEI 1991-2020 normals [@ncei_normals] | Normal daily heating degree days | No key |
+| NWS api.weather.gov [@nws_api] | 7-day forecast for the tank calculator | User-Agent only |
 
 NYMEX heating oil futures were left out because EIA stopped updating them in April 2024. The NY Harbor spot price carries the same signal.
 
@@ -104,12 +105,14 @@ features_df |>
 
 Data last prepared: `r format(prep_settings$prepared_at, "%B %d, %Y")`.
 
-##### Tank and household inputs (K-factor)
-
 ### Days Until Reserve Level
 
-```{r Tank Inputs}
+The first part of this project is calculating the number of days until a refill is needed. Instead of calculating a k-factor using historic oil refill, I assigned an estimated k-factor of 5.5 and .25 gallons of oil used each day per person for hot water heating.
 
+I assigned refills points as well which was discussed in the approach.
+
+```{r}
+#| label: Tank-Inputs
 tank_inputs <- tibble(
   tank_size_gal   = 275,
   gallons_on_hand = 300,
@@ -121,13 +124,14 @@ tank_inputs <- tibble(
 default_k_factor <- 5.5
 hot_water_gal_per_person_day <- 0.25
 
-# Refill points in gallons (see Approach)
-reserve_days     <- 7     # days of oil to keep for delivery lead time
-sludge_gal       <- 20    # oil at the bottom that shouldn't be drawn down
-min_delivery_gal <- 100   # typical dealer minimum delivery
+# Refill points in gallons 
+reserve_days     <- 7
+sludge_gal       <- 20
+min_delivery_gal <- 100
 ```
 
 ```{r}
+#| label: Refill-Calculations
 hot_water_gal_day <- hot_water_gal_per_person_day * tank_inputs$occupants
 
 # Must refill at or below this: reserve_days at the coldest normal day's burn rate
@@ -140,6 +144,7 @@ early_fill_gal <- max(tank_inputs$tank_size_gal - min_delivery_gal, reserve_gal)
 
 tibble(reserve_gal, early_fill_gal)
 
+# Filter NWS daily and calculate HDD
 forecast_hdd <- nws_daily |>
   filter(!is.na(tmax), !is.na(tmin)) |>
   transmute(
@@ -150,6 +155,7 @@ forecast_hdd <- nws_daily |>
 
 start_date <- Sys.Date() + 1
 
+# Joins NWS daily with HDD norms
 hdd_path <- tibble(date = seq(start_date, by = "day", length.out = 180)) |>
   mutate(month_day = format(date, "%m-%d")) |>
   left_join(hdd_normals, by = "month_day") |>
@@ -167,13 +173,15 @@ sum(is.na(hdd_path$hdd))
 count(hdd_path, source)
 ```
 
-```{r Refill Date}
+```{r}
+#| label: Get-Refill-Row
 refill_row <- hdd_path |>
   filter( tank_amount <= reserve_gal) |>
   slice(1)
 ```
 
-```{r Tank Amount Graph}
+```{r}
+#| label: Graph-Refill-Window
 reorder <- hdd_path |> filter(tank_amount <= reserve_gal) |> slice(1)
 forecast_end <- max(hdd_path$date[hdd_path$source == "forecast"])
 
@@ -181,13 +189,13 @@ hdd_path |>
   filter(date <= reorder$date + 14) |>   # show a little past the crossing
   ggplot(aes(x = date, y = tank_amount)) +
   annotate("rect", xmin = min(hdd_path$date), xmax = forecast_end,
-           ymin = -Inf, ymax = Inf, alpha = 0.1, fill = "steelblue") +
-  geom_hline(yintercept = reserve_gal, linetype = "dashed", colour = "firebrick") +
+           ymin = -Inf, ymax = Inf, alpha = 0.1, fill = "blue") +
+  geom_hline(yintercept = reserve_gal, linetype = "dashed", colour = "red") +
   geom_line(linewidth = 1) +
-  geom_point(data = reorder, colour = "firebrick", size = 3) +
+  geom_point(data = reorder, colour = "red", size = 3) +
   annotate("text", x = reorder$date, y = reserve_gal,
            label = paste("Reorder by", format(reorder$date, "%b %d")),
-           vjust = -1, hjust = 1, colour = "firebrick") +
+           vjust = -1, hjust = 1, colour = "red") +
   scale_y_continuous(limits = c(0, tank_inputs$tank_size_gal)) +
   scale_x_date(date_labels = "%b %d") +
   labs(
@@ -301,7 +309,7 @@ folds  <- rolling_origin(train_df, initial = n_init, assess = 26,
 
 #### Models
 
-Since I am creating multiple models, I used the tidy models recipe function. I am predicting label which is buy / wait with all the predictors described above. I added two preprocessing steps, the first replaced missing values in each predictors with the column's median, this is done for the early-October where 1, 2, and 4 week change features can be missing. The second normalized predictors to be between 0 and 1, due to feature being different units.
+Since I am creating multiple models, I used the tidymodels [@tidymodels] recipe function. I am predicting label which is buy / wait with all the predictors described above. I added two preprocessing steps, the first replaced missing values in each predictors with the column's median, this is done for the early-October where 1, 2, and 4 week change features can be missing. The second normalized predictors to be between 0 and 1, due to feature being different units.
 
 The metrics I will be using are ROC AUC and accuracy.
 
@@ -321,7 +329,7 @@ buy_rec <- recipe(
 buy_metrics <- metric_set(roc_auc, accuracy)
 ```
 
-The 3 models I will be using are logistic regression, random forest, and XG Boost. Each model was re-sampled using the rolling origin CV folds.
+The 3 models I will be using are logistic regression, random forest [@ranger], and XG Boost [@xgboost]. Each model was re-sampled using the rolling origin CV folds.
 
 ```{r}
 #| label: logistic-regression
@@ -389,11 +397,12 @@ xgb_final_wf <- finalize_workflow(xgb_wf, select_best(xgb_tune, metric = "roc_au
 
 #### Comparison
 
+After the models were trained, I compared the models on the different rolling folds. The testing sets will be left for comparing the cost savings that each models provides.
+
 ```{r}
 #| label: cv-comparison
 
-# Compare the models on the rolling folds (use this, not the test set,
-# when deciding between versions)
+# Compare the models on the rolling folds
 bind_rows(
   collect_metrics(log_cv) |> mutate(model = "Logistic regression"),
   show_best(rf_tune,  metric = "roc_auc", n = 1) |> mutate(model = "Random forest"),
@@ -726,3 +735,26 @@ test_tuned |>
             by = "model") |>
   select(model, cutoff, savings_at_report_cutoff, tuned_savings)
 ```
+
+### Conclusion
+
+I set out to build a refill-timing tool for a household with a 275 gallon heating oil tank: a K-factor calculation of days until the reserve level, plus a buy/wait classifier that says whether to refill early or wait. I judged the classifier in dollars by replaying each strategy week by week against simply filling at the reserve level.
+
+#### What I found
+
+On the two test seasons (2024-25 and 2025-26) the models looked promising. Logistic regression saved about \$79 per season, XGBoost \$71 and the random forest \$48, out of about \$4,790 per season. But filling early with no model saved \$64 on its own, and almost all of the savings came from 2025-26, when prices rose through the winter. Over 12 earlier seasons (2012-13 to 2023-24, walk-forward), the savings mostly disappeared: XGBoost saved about \$9 per season, logistic regression \$6, the random forest \$1, and filling early lost \$3. Tuning the buy cutoff did not help, which suggests the limit is the signal in the data, not the threshold. If the classifier is used, I recommend logistic regression because it is the simplest and was within a few dollars of the best model, but timing a refill on price saved only about \$5-10 per season over the long run.
+
+#### Why this result is useful
+
+A short backtest made the strategy look much stronger than it was, and the longer validation corrected that. Reporting a small or null result gives a realistic size for the effect and can save others from trusting a similar tool. It also makes sense: retail heating oil prices mostly follow wholesale markets that are hard to predict weeks ahead, and a home tank only allows a waiting window of a few weeks.
+
+The tank side of the tool holds up better. Knowing how many days are left before the reserve level helps a household avoid running out and avoid small or emergency deliveries, which often cost more per gallon. Bigger savings come from using less oil, such as weatherization, which saved 17.7% of fuel oil use in Northeast homes [@ornl1994], or a thermostat setback, worth up to 10% a year [@doe_thermostats], and from comparing dealer quotes.
+
+#### Limitations and future work
+
+The prices are EIA's weekly New York averages, not an individual dealer's quote. The results cover one weather station, one tank size, an assumed K-factor, only two test seasons, and my choices for the reserve level, minimum delivery and 5 cent threshold. In future work I would look for seasonality by comparing a SARIMA model with a time-series foundation model, test a hedge using Kalshi's weekly heating oil markets, and estimate a real K-factor from my own delivery records.
+
+## References
+
+::: {#refs}
+:::
