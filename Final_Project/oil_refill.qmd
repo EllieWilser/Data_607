@@ -62,7 +62,7 @@ The model will be tested against a simple baseline on historical EIA weekly resi
 All data is pulled and cleaned in `data_prep.qmd`, which saves the results to `data/`. Render **`data_prep.qmd`** first, then this file. This file only reads the saved files, so it never calls an API. All analysis is done in R [@r_core] with the tidyverse [@tidyverse].
 
 | Source | What it provides | Access |
-|----|----|----|
+|------------------------|------------------------|------------------------|
 | EIA API v2, weekly heating oil and propane prices [@eia_api] | New York weekly residential No. 2 heating oil price (the target) | Free key (`EIA_API_KEY` in `~/.Renviron`) |
 | EIA API v2, spot prices | NY Harbor No. 2 heating oil and ULSD spot prices, WTI crude | Same key |
 | EIA API v2, weekly stocks | U.S. distillate fuel oil inventories | Same key |
@@ -752,7 +752,7 @@ The tank side of the tool holds up better. Knowing how many days are left before
 
 #### Limitations and future work
 
-The prices are EIA's weekly New York averages, not an individual dealer's quote. The results cover one weather station, one tank size, an assumed K-factor, only two test seasons, and my choices for the reserve level, minimum delivery and 5 cent threshold. In future work I would look for seasonality by comparing a SARIMA model with a time-series foundation model, test a hedge using Kalshi's weekly heating oil markets, and estimate a real K-factor from my own delivery records.
+The prices are EIA's weekly New York averages, not an individual dealer's quote. The results cover one weather station, one tank size, an assumed K-factor, only two test seasons, and my choices for the reserve level, minimum delivery and 5 cent threshold. In future work I would look for seasonality by comparing a SARIMA model with a time-series foundation model, test a hedge using Kalshi's weekly heating oil markets, and estimate a real K-factor from real delivery records.
 
 ## References
 
